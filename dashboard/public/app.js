@@ -702,6 +702,147 @@ settingsForm.addEventListener("submit", (e) => {
   });
 });
 
+/* --- filament change --------------------------------------------------- */
+//
+// One button per step; the server re-checks every step against the printer
+// (idle, nozzle hot enough). While the panel is open the nozzle is read every
+// two seconds over the G-code port.
+
+const fil = { info: null, timer: null, busy: false, filled: false };
+const filWizard = $("#fil-wizard");
+const filOpenBtn = $("#fil-open");
+const filFrom = $("#fil-from");
+const filTo = $("#fil-to");
+
+function filSay(text, tone = "") {
+  const el = $("#fil-msg");
+  el.textContent = text;
+  el.dataset.tone = tone;
+}
+
+function paintLoaded(m) {
+  $("#fil-loaded").innerHTML = m
+    ? `<span class="fil-swatch" style="background:${esc(m.color || "transparent")}"></span>loaded: ${esc(m.type)}${m.name ? ` · ${esc(m.name)}` : ""}`
+    : "loaded: not recorded";
+}
+
+const PRINTING = ["printing", "pause", "paused", "pausing", "busy"];
+
+function paintFilament() {
+  const info = fil.info;
+  if (!info) return;
+  paintLoaded(info.loaded);
+  const types = Object.keys(info.temps);
+  if (!fil.filled) {
+    const opts = types.map((t) => `<option value="${esc(t)}">${esc(t)} · ${info.temps[t]}°</option>`).join("");
+    filFrom.innerHTML = opts;
+    filTo.innerHTML = opts;
+    filFrom.value = info.loaded?.type || "PLA";
+    filTo.value = types.find((t) => t !== filFrom.value) || "PLA";
+    fil.filled = true;
+  }
+  const ch = info.change;
+  if (ch) { filFrom.value = ch.from; filTo.value = ch.to; }
+  filFrom.disabled = filTo.disabled = Boolean(ch);
+
+  const r = info.reading;
+  const temp = ch ? ch.temp : Math.max(info.temps[filFrom.value] || 0, info.temps[filTo.value] || 0);
+  const hot = Boolean(ch && r && r.nozzle >= ch.temp - info.slack);
+  const tempEl = $("#fil-temp");
+  tempEl.textContent = r && r.nozzle != null
+    ? `nozzle ${r.nozzle.toFixed(0)}° → ${Number(r.target || 0).toFixed(0)}°${r.machine && r.machine !== "READY" ? ` · ${r.machine}` : ""}`
+    : "nozzle —";
+  tempEl.dataset.hot = r && r.nozzle > 50 ? "1" : "";
+  $("#fil-heat-note").textContent = ch
+    ? (hot ? `at temperature for ${ch.from} → ${ch.to}` : `heating to ${ch.temp}° for ${ch.from} → ${ch.to}…`)
+    : `heats the nozzle to ${temp}°, the bed stays off`;
+
+  const printing = PRINTING.includes(state.status?.detail?.status) || (r && r.machine && r.machine !== "READY");
+  const can = info.canControl && !fil.busy && !printing;
+  const btn = (s) => filWizard.querySelector(`[data-fil="${s}"]`);
+  btn("heat").disabled = !can;
+  for (const s of ["unload", "load", "purge"]) btn(s).disabled = !can || !hot;
+  btn("finish").disabled = !can || !ch;
+  btn("record").disabled = !info.canControl || fil.busy || Boolean(ch);
+  btn("cancel").disabled = fil.busy || !ch;
+  btn("finish").classList.toggle("go", Boolean(ch && ["load", "purge"].includes(ch.step)));
+
+  if (!info.canControl) filSay("Filament change works only from the computer running the dashboard (config.json: allowRemoteSettings).", "bad");
+  else if (printing && !fil.busy) filSay("A print is running or paused: filament change is locked.", "bad");
+}
+
+async function filRefresh(withReading) {
+  try {
+    fil.info = await api(withReading ? "/api/filament/reading" : "/api/filament");
+  } catch (e) {
+    if (withReading && !fil.busy) filSay(String(e.message), "bad");
+    if (!fil.info) return;
+  }
+  paintFilament();
+}
+
+function filPoll(on) {
+  clearInterval(fil.timer);
+  fil.timer = on ? setInterval(() => { if (!document.hidden) filRefresh(true); }, 2000) : null;
+}
+
+filOpenBtn.addEventListener("click", async () => {
+  const open = filWizard.hidden;
+  filWizard.hidden = !open;
+  filOpenBtn.setAttribute("aria-expanded", String(open));
+  filOpenBtn.textContent = open ? "Close" : "Change filament";
+  filPoll(open);
+  if (open) { filSay(""); await filRefresh(true); }
+});
+
+for (const sel of [filFrom, filTo]) sel.addEventListener("change", paintFilament);
+
+const FIL_CONFIRM = {
+  heat: (t) => `Heat the nozzle to ${t} °C now? The bed stays off. Stay near the printer.`,
+  unload: () => "Unload: the extruder will push 8 mm, then pull the filament back about 85 mm. Go?",
+  load: () => "Load: is the new filament pushed into the extruder until it stops? The extruder will feed about 90 mm and purge it through the nozzle.",
+  record: () => `Save ${filTo.value} as the loaded filament without moving the printer?`,
+};
+
+const FIL_DONE = {
+  heat: (i) => `Heating to ${i.change.temp}°. Unload unlocks at ${i.change.temp - i.slack}°.`,
+  unload: () => "Unloading. When the extruder stops, press the lever and pull the old filament out.",
+  load: () => "Loading: the new plastic should come out of the nozzle in a few seconds.",
+  purge: () => "Purging 20 mm.",
+  finish: (i) => `Done: ${i.loaded.type} loaded, heater off. Slicing now defaults to ${i.loaded.type}.`,
+  cancel: () => "Cancelled, heater off.",
+  record: (i) => `Saved: ${i.loaded.type} loaded.`,
+};
+
+filWizard.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-fil]");
+  if (!b || b.disabled) return;
+  const step = b.dataset.fil;
+  const temp = Math.max(fil.info.temps[filFrom.value], fil.info.temps[filTo.value]);
+  if (FIL_CONFIRM[step] && !confirm(FIL_CONFIRM[step](temp))) return;
+  fil.busy = true;
+  paintFilament();
+  filSay("sending…");
+  const body = { step, from: filFrom.value, to: filTo.value };
+  if (step === "finish" || step === "record") {
+    body.type = filTo.value;
+    body.name = $("#fil-name").value.trim();
+    body.color = $("#fil-color").value;
+  }
+  try {
+    fil.info = await api("/api/filament", { method: "POST", body });
+    filSay(FIL_DONE[step](fil.info), "ok");
+    if (step === "finish" || step === "record") $("#fil-name").value = "";
+  } catch (err) {
+    filSay(String(err.message), "bad");
+  } finally {
+    fil.busy = false;
+    paintFilament();
+  }
+});
+
+filRefresh(false);
+
 /* --- status ------------------------------------------------------------ */
 
 function setNote(text) {
@@ -795,6 +936,9 @@ function applyState(msg) {
   modesEl.querySelector("[data-view='projects']").dataset.badge = badge ? String(badge) : "";
   const ready = state.queue.filter((q) => q.state === "waiting" || q.state === "ready").length;
   modesEl.querySelector("[data-view='queue']").dataset.badge = ready ? String(ready) : "";
+
+  if (filWizard.hidden && "loadedFilament" in msg) paintLoaded(msg.loadedFilament);
+  if (!filWizard.hidden) paintFilament();
 
   paintRefresh();
   paintUpNext();

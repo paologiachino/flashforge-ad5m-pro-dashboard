@@ -145,6 +145,43 @@
         </div>
       </section>
 
+      <section class="block filchange" id="filament-block">
+        <div class="refresh-row">
+          <span class="k">spool</span>
+          <button type="button" class="ghost-btn" id="fil-open" aria-expanded="false" aria-controls="fil-wizard">Change filament</button>
+        </div>
+        <div class="mono tiny" id="fil-loaded">loaded: not recorded</div>
+        <div class="fil-wizard" id="fil-wizard" hidden>
+          <div class="fil-pick">
+            <label><span class="k">in the printer</span><select id="fil-from"></select></label>
+            <label><span class="k">new spool</span><select id="fil-to"></select></label>
+          </div>
+          <div class="fil-temp mono" id="fil-temp">nozzle —</div>
+          <ol class="fil-steps">
+            <li><button type="button" class="go" data-fil="heat">1 · Heat</button>
+              <span class="tiny" id="fil-heat-note">heats the nozzle only, the bed stays off</span></li>
+            <li><button type="button" class="ghost-btn" data-fil="unload" disabled>2 · Unload</button>
+              <span class="tiny">pulls the filament back; then press the extruder lever and pull the old filament out</span></li>
+            <li><button type="button" class="ghost-btn" data-fil="load" disabled>3 · Load</button>
+              <span class="tiny">first push the new filament into the extruder until it stops, then press Load</span></li>
+            <li><button type="button" class="ghost-btn" data-fil="purge" disabled>Purge 20 mm</button>
+              <span class="tiny">repeat until the plastic coming out is the new colour</span></li>
+            <li class="fil-finish">
+              <span class="fil-meta">
+                <input type="text" id="fil-name" maxlength="80" placeholder="name, e.g. Sunlu PETG black" autocomplete="off">
+                <input type="color" id="fil-color" value="#d8d8d8" aria-label="filament colour">
+              </span>
+              <button type="button" class="ghost-btn" data-fil="finish" disabled>4 · Done, heater off</button>
+            </li>
+          </ol>
+          <p class="mono tiny fil-msg" id="fil-msg" role="status"></p>
+          <div class="refresh-row">
+            <button type="button" class="ghost-btn" data-fil="record" title="Save the new spool without moving the printer">Save only</button>
+            <button type="button" class="ghost-btn" data-fil="cancel">Cancel · heater off</button>
+          </div>
+        </div>
+      </section>
+
       <section class="block facts">
         <div><span class="k">filament</span><span data-field="filament">—</span></div>
         <div><span class="k">speed</span><span data-field="speed">—</span></div>
@@ -157,7 +194,7 @@
 
       <div class="block up-next" id="up-next" hidden></div>
 
-      <p class="fine">View only. This page never starts, pauses or cancels a print.</p>
+      <p class="fine">This page never starts, pauses or cancels a print. The only thing it drives is a filament change, refused while a print is running.</p>
     </aside>
   </main>
 

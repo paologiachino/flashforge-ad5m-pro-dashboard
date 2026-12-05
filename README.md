@@ -86,14 +86,36 @@ a fixed IP address in your router.
 
 | Tab | Contents |
 | --- | --- |
-| **Print** | Status, temperatures, layer-by-layer progress, toolpath preview, camera. |
+| **Print** | Status, temperatures, layer-by-layer progress, toolpath preview, camera, **Change filament**. |
 | **Projects** | Projects and parts, with the STL to rotate in 3D and *Approve* / *Revise* buttons. *Export all* / *Import…*; per project: tags, description, images, *Export* and *MakerWorld package*. |
 | **Queue** | Print queue: nothing starts until you press *Bed clear – release*. |
 | **History** | Past prints, duration, filament used and cost. |
 | **Settings** | Printer connection, model and camera. |
 
-The dashboard is **view only**: it never starts, pauses or cancels a print. Claude does
-that through the MCP server, after you confirm.
+The dashboard never starts, pauses or cancels a print. Claude does that through the MCP
+server, after you confirm. The one thing the dashboard drives is a **filament change**.
+
+### Changing filament
+
+*Print → spool → Change filament* walks through the change one button at a time:
+
+1. **Heat**: pick what is in the printer and the new spool; the nozzle heats to the hotter
+   of the two (PLA 220 °C, TPU 230 °C, PETG 255 °C, ABS/ASA 260 °C). The bed stays off.
+2. **Unload** (unlocks within 5 °C of the target): pushes 8 mm, then pulls the filament back
+   85 mm. Press the extruder lever and pull the old filament out.
+3. **Load**: push the new filament into the extruder until it stops, then press Load: it feeds
+   60 mm and purges 30 mm. **Purge 20 mm** repeats until the new colour comes out clean.
+4. **Done**: saves the new spool (type, optional name and colour) and turns the heater off.
+   *Save only* records a spool changed on the printer's own screen without moving anything.
+
+Every step re-reads the printer and is refused unless it is idle (no print running or
+paused). *Cancel* turns the heater off, and so does leaving a change idle for 10 minutes.
+Like Settings, it only works from the computer running the dashboard unless
+`allowRemoteSettings` is set. The extruder is driven over the printer's G-code port
+(TCP 8899), since the HTTP API on 8898 cannot move it.
+
+The spool is stored in `filament.json` beside the database (`FILAMENT_FILE` overrides it). The MCP server's `scad_slice` uses it when no `filament` is
+given: PLA, PETG, ABS, ASA or TPU → `Flashforge Generic <type>`, and says so in its output.
 
 Open it at `http://127.0.0.1:3470`, or from other devices on the same network at
 `http://<mac-name>.local` (port 80) or `http://<mac-ip>:3470`.
@@ -131,6 +153,9 @@ Setting `PRINTER_CONFIG` pins that file and disables the other `printer.json` fa
 | GET | `/api/status` · `/api/events` | Status, also as a Server-Sent Events stream. |
 | GET | `/api/camera/stream` | Shared MJPEG stream. |
 | GET | `/api/camera/snapshot` | Single JPEG image. |
+| GET | `/api/filament` | Loaded spool, change temperatures and the change in progress. |
+| GET | `/api/filament/reading` | Machine state and nozzle temperature, read over TCP 8899. |
+| POST | `/api/filament` | `{ step }`: `heat` (`from`, `to`), `unload`, `load`, `purge` (`purgeMm`, 5-60), `finish` (`name?`, `color?`), `cancel`, or `record` (`type`, `name?`, `color?`). 409 while a print is running or paused, or before the nozzle is hot. Localhost only, unless `allowRemoteSettings`. |
 | GET | `/api/settings` | Settings, **without** the check code. |
 | POST | `/api/settings` | Save. Localhost only, unless `allowRemoteSettings` is set. |
 | POST | `/api/settings/test` | Test the connection with the form values. |

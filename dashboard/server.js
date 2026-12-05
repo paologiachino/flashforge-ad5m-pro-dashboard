@@ -2,10 +2,11 @@
 // Flashforge Adventurer 5M / 5M Pro dashboard: projects, review queue, print
 // history, live camera and printer settings.
 //
-// The printer is only ever read (/detail, plus its camera while someone is
-// watching). Nothing here starts, pauses, cancels or uploads a job — the agent
-// does that through the openscad MCP server once the user has released a queue
-// entry here.
+// The printer is read (/detail, plus its camera while someone is watching).
+// The one thing the dashboard drives is a filament change (heat, unload, load,
+// purge), refused while a job is running or paused. Nothing here starts,
+// pauses, cancels or uploads a job — the agent does that through the openscad
+// MCP server once the user has released a queue entry here.
 
 import http from "node:http";
 import {
@@ -18,6 +19,10 @@ import { fileURLToPath } from "node:url";
 import { networkInterfaces, homedir } from "node:os";
 import { timingSafeEqual } from "node:crypto";
 import { parseGcode, encodeToolpath, gcodeStats } from "./gcode-parse.js";
+import {
+  GCODE_PORT, CHANGE_TEMPS, TEMP_SLACK, sendGcode, stepGcode, changeTemp,
+  parseM105, parseM119, readLoaded, writeLoaded, checkLoaded,
+} from "./filament.js";
 
 // node:sqlite landed in Node 22. Say so plainly rather than dying inside the
 // module loader with ERR_UNKNOWN_BUILTIN_MODULE.
@@ -110,6 +115,11 @@ const CFG = {
     ? process.env.GCODE_DIRS.split(";").map((s) => s.trim()).filter(Boolean)
     : fileCfg.gcodeDirs) || [LIBRARY],
 };
+
+// What is loaded now, written by the filament change. It sits beside the
+// database: that folder is always writable, also in a container whose user has
+// no home directory.
+const FILAMENT_FILE = resolve(process.env.FILAMENT_FILE || join(dirname(CFG.db), "filament.json"));
 
 const configured = () => Boolean(CFG.ip && CFG.serial && CFG.checkCode);
 
@@ -411,6 +421,7 @@ function statePayload() {
       ...CFG.filament,
       perGram: CFG.filament.spoolCost / CFG.filament.spoolGrams,
     },
+    loadedFilament: readLoaded(FILAMENT_FILE),
     polling: Boolean(pollTimer),
     viewers: clients.size,
     liveViewers: liveViewers(),
@@ -600,6 +611,136 @@ on("GET", /^\/api\/camera\/snapshot$/, async (req, res) => {
   if (!r.ok) return json(res, 502, { error: `camera answered HTTP ${r.status}` });
   send(res, 200, "image/jpeg", Buffer.from(await r.arrayBuffer()), { headers });
 });
+
+// --- filament change -------------------------------------------------------
+//
+// The only place the dashboard drives the printer: heat the nozzle, unload,
+// load and purge, one step per button press, through the G-code port. Every
+// step re-reads the machine and is refused unless it is idle (no job running
+// or paused), and extruding is refused until the nozzle is hot enough. The
+// loaded material is kept in filament.json beside printer.json; the openscad
+// MCP server picks its slicer profile from it.
+
+const GCODE_PORT_USED = Number(process.env.PRINTER_GCODE_PORT) || GCODE_PORT;
+// A change left half-way does not keep the nozzle hot forever.
+const CHANGE_IDLE_MS = Number(process.env.FILAMENT_IDLE_MS) || 10 * 60 * 1000;
+let change = null; // { from, to, temp, step, since }
+let changeIdle = null;
+let filamentBusy = false;
+
+const gcode = (lines) => sendGcode(CFG.ip, lines, { port: GCODE_PORT_USED });
+
+async function machineReading() {
+  const [m119, m105] = await gcode(["M119", "M105"]);
+  return { machine: parseM119(m119), ...parseM105(m105) };
+}
+
+function endChange(why) {
+  clearTimeout(changeIdle);
+  changeIdle = null;
+  if (change) console.log(`filament change ended: ${why}`);
+  change = null;
+}
+
+function armChangeIdle() {
+  clearTimeout(changeIdle);
+  changeIdle = setTimeout(async () => {
+    try {
+      const r = await machineReading();
+      if (r.machine === "READY") await gcode(["M104 S0"]);
+    } catch (e) { console.error("filament idle cool-down:", e.message); }
+    endChange("idle, heater off");
+  }, CHANGE_IDLE_MS);
+  changeIdle.unref?.();
+}
+
+const filamentPayload = (req, reading = null) => ({
+  loaded: readLoaded(FILAMENT_FILE),
+  temps: CHANGE_TEMPS,
+  slack: TEMP_SLACK,
+  change,
+  reading,
+  canControl: canEditSettings(req),
+});
+
+const httpError = (status, message) => Object.assign(new Error(message), { status });
+
+on("GET", /^\/api\/filament$/, (req, res) => json(res, 200, filamentPayload(req)));
+
+on("GET", /^\/api\/filament\/reading$/, async (req, res) => {
+  if (!configured()) return json(res, 409, { error: "printer not configured - open Settings" });
+  json(res, 200, filamentPayload(req, await machineReading()));
+});
+
+on("POST", /^\/api\/filament$/, async (req, res) => {
+  const b = await readJson(req).catch((e) => { throw httpError(e.status || 400, e.message); });
+  const step = String(b?.step || "");
+
+  // Writing down what is loaded (e.g. after a change done on the printer's own
+  // screen) needs no printer at all.
+  if (step === "record") {
+    const m = checkLoaded(b);
+    if (m.error) return json(res, 400, { error: m.error });
+    writeLoaded(FILAMENT_FILE, { ...m, since: now() });
+    return json(res, 200, filamentPayload(req));
+  }
+
+  if (!["heat", "unload", "load", "purge", "finish", "cancel"].includes(step)) {
+    return json(res, 400, { error: "step must be heat, unload, load, purge, finish, cancel or record" });
+  }
+  if (!configured()) return json(res, 409, { error: "printer not configured - open Settings" });
+  if (filamentBusy) return json(res, 409, { error: "another filament step is still being sent" });
+  filamentBusy = true;
+  try {
+    const reading = await machineReading();
+    const idle = reading.machine === "READY";
+
+    if (step === "cancel") {
+      // Never touch the heater while a job owns the printer.
+      if (idle && change) await gcode(["M104 S0"]);
+      endChange("cancelled");
+      return json(res, 200, filamentPayload(req, reading));
+    }
+    if (!idle) {
+      throw httpError(409, `the printer is busy (${reading.machine || "unknown state"}): ` +
+        "filament can only be changed while no print is running or paused");
+    }
+
+    if (step === "heat") {
+      const from = String(b.from || "");
+      const to = String(b.to || "");
+      let temp;
+      try { temp = changeTemp(from, to); } catch (e) { throw httpError(400, e.message); }
+      await gcode([`M104 S${temp}`]);
+      change = { from, to, temp, step, since: now() };
+      armChangeIdle();
+      console.log(`filament change ${from} -> ${to}: heating to ${temp}C`);
+      return json(res, 200, filamentPayload(req, { ...reading, target: temp }));
+    }
+
+    if (!change) throw httpError(409, "start with heat: no filament change in progress");
+
+    if (step === "finish") {
+      const m = checkLoaded({ type: change.to, name: b.name, color: b.color });
+      if (m.error) throw httpError(400, m.error);
+      await gcode(["M104 S0"]);
+      writeLoaded(FILAMENT_FILE, { ...m, since: now() });
+      endChange(`finished, ${m.type} loaded, heater off`);
+      return json(res, 200, filamentPayload(req, { ...reading, target: 0 }));
+    }
+
+    // unload, load, purge
+    if (!(reading.nozzle >= change.temp - TEMP_SLACK)) {
+      throw httpError(409, `nozzle at ${Math.round(reading.nozzle ?? 0)}°C: wait until it reaches ${change.temp - TEMP_SLACK}°C`);
+    }
+    await gcode(stepGcode(step, { purgeMm: b.purgeMm }));
+    change.step = step;
+    armChangeIdle();
+    return json(res, 200, filamentPayload(req, reading));
+  } finally {
+    filamentBusy = false;
+  }
+}, { local: true });
 
 // --- settings --------------------------------------------------------------
 //
@@ -1449,12 +1590,12 @@ function listenOn(port) {
   return s;
 }
 
-console.log("Flashforge Adventurer 5M / 5M Pro dashboard — projects, queue, history (printer is read-only)");
+console.log("Flashforge Adventurer 5M / 5M Pro dashboard — projects, queue, history, filament change");
 console.log(`  library  ${CFG.library}`);
 console.log(`  projects ${CFG.projectsRoot}`);
 console.log(`  db       ${CFG.db}`);
 listenOn(CFG.port);
 if (CFG.listen80 && CFG.port !== 80) listenOn(80);
 console.log(configured()
-  ? `Printer ${CFG.ip}:${PORT_PRINTER} is read only while a tab has auto-refresh on.`
+  ? `Printer ${CFG.ip}:${PORT_PRINTER} is read while a tab has auto-refresh on; only a filament change drives it.`
   : "No printer yet: open Settings in the dashboard.");

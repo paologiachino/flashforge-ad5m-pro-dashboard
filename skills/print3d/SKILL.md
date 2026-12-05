@@ -59,7 +59,9 @@ Design-only ends here: give the project directory, done.
 Review = no: skip to 7 without pausing.
 
 **7. Ask:** "What filament is loaded — PLA or PETG?"
-Ask once per session, then remember it. Never guess.
+Ask once per session, then remember it. Never guess. If the dashboard has a
+spool recorded (its *Change filament* panel), `scad_slice` reports it on the
+Filament line: confirm that with the user instead of asking from scratch.
 PETG: pass it to `scad_slice` and remind them to glue-stick the plate.
 
 **8. Slice**
@@ -112,7 +114,8 @@ The **5M Pro** is enclosed and has a camera: ABS and ASA are possible
 for PLA suggest opening the lid or door to avoid heat creep. The plain **5M** is
 open-frame: stick to PLA and PETG.
 
-Usually PLA, sometimes PETG. Slicing defaults to PLA — always ask, never assume.
+Usually PLA, sometimes PETG. Slicing follows the spool recorded in the dashboard,
+else PLA — always confirm, never assume.
 PETG runs 255 C against PLA's 220 C, so slicing one as the other ruins the print.
 
 Talk to the user in the language they write in.

@@ -162,6 +162,29 @@ function resolveProfiles({ printer = defaultPrinter(), nozzle = "0.4", quality =
   return { machinePath, processPath: join(processDir, candidates[0]) };
 }
 
+// The dashboard's "Change filament" records what is in the printer. Slicing
+// follows it when the caller names no filament profile.
+const FILAMENT_PROFILES = {
+  PLA: "Flashforge Generic PLA", PETG: "Flashforge Generic PETG", ABS: "Flashforge Generic ABS",
+  ASA: "Flashforge Generic ASA", TPU: "Flashforge Generic TPU",
+};
+
+async function loadedFilament() {
+  try {
+    const j = await dash("/api/filament");
+    if (FILAMENT_PROFILES[j.loaded?.type]) return j.loaded;
+  } catch { /* dashboard not running */ }
+  // FILAMENT_FILE: the dashboard's filament.json (beside its database), for
+  // slicing while the dashboard is down.
+  if (process.env.FILAMENT_FILE) {
+    try {
+      const j = JSON.parse(readFileSync(process.env.FILAMENT_FILE, "utf8"));
+      if (FILAMENT_PROFILES[j.type]) return j;
+    } catch { /* missing or bad */ }
+  }
+  return null;
+}
+
 function resolveFilament(name = "Flashforge Generic PLA") {
   const dir = join(PROFILES, "filament");
   const exact = join(dir, name.endsWith(".json") ? name : `${name}.json`);
@@ -392,9 +415,10 @@ const TOOLS = [
         nozzle: { type: "string", enum: ["0.25", "0.4", "0.6", "0.8"], default: "0.4" },
         quality: { type: "string", enum: ["fine", "standard", "draft"], default: "standard",
           description: "On a 0.4 nozzle: fine=0.12mm, standard=0.20mm, draft=0.24mm." },
-        filament: { type: "string", default: "Flashforge Generic PLA",
+        filament: { type: "string",
           description: "Filament profile name. A partial name returns close matches. " +
-            "Use \"Flashforge Generic PETG\" when PETG is loaded - the temps differ a lot." },
+            "Leave it out to follow the spool recorded with the dashboard's Change filament " +
+            "(PLA, PETG, ABS, ASA, TPU -> Flashforge Generic <type>); Flashforge Generic PLA if none is recorded." },
         bedType: { type: "string", default: "High Temp Plate",
           enum: ["High Temp Plate", "Textured PEI Plate", "Engineering Plate", "Cool Plate"],
           description: "Leave as the default. The 5M's stock plate is High Temp Plate; " +
@@ -653,7 +677,8 @@ async function call(name, a = {}) {
       if (fit.includes("DOES NOT FIT")) return text(fit, true);
     }
     const { machinePath, processPath: systemProcess } = resolveProfiles(a);
-    const filamentPath = resolveFilament(a.filament);
+    const loaded = a.filament ? null : await loadedFilament();
+    const filamentPath = resolveFilament(a.filament || (loaded ? FILAMENT_PROFILES[loaded.type] : undefined));
     const dir = mkdtempSync(join(tmpdir(), "slice-"));
 
     // Fuzzy Skin is a toolpath effect decided while slicing - there is nothing to
@@ -706,7 +731,9 @@ async function call(name, a = {}) {
       `Sliced -> ${out}  (${(statSync(out).size / 1024).toFixed(0)} KB)`,
       `Machine:  ${basename(machinePath, ".json")}`,
       `Process:  ${basename(processPath, ".json")}`,
-      `Filament: ${basename(filamentPath, ".json")}`,
+      `Filament: ${basename(filamentPath, ".json")}` + (a.filament ? "" : loaded
+        ? `  (follows the loaded spool: ${loaded.type}${loaded.name ? `, ${loaded.name}` : ""})`
+        : "  (default: no loaded filament recorded in the dashboard)"),
       `Plate:    ${bedType}`,
       `Temps:    nozzle ${noz || "?"}C, bed ${bed || "?"}C`,
       fuzzy !== "none"
