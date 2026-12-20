@@ -6,7 +6,7 @@
 // HTTP REST on :8898, auth by serialNumber + checkCode (printer Settings -> Network, LAN mode).
 
 import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, readdirSync, renameSync, statSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, readdirSync, renameSync, statSync, copyFileSync, unlinkSync } from "node:fs";
 import { tmpdir, networkInterfaces, homedir } from "node:os";
 import { join, resolve, basename, extname, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,6 +45,18 @@ const VIEWS = {
 // OpenSCAD snapshots omit fonts.conf, which makes text() fall back to a zero-width
 // stroke font that renders but cannot print. Point fontconfig at the one we ship.
 const FONTCONF = join(dirname(fileURLToPath(import.meta.url)), "fonts.conf");
+
+// rename() cannot cross volumes (EXDEV): the slicer writes to the system temp dir, and the
+// library often lives on a network share. Fall back to copy + delete in that case.
+function moveFile(from, to) {
+  try {
+    renameSync(from, to);
+  } catch (e) {
+    if (e.code !== "EXDEV") throw e;
+    copyFileSync(from, to);
+    try { unlinkSync(from); } catch { /* temp file; the OS cleans it up */ }
+  }
+}
 
 function run(bin, args, timeoutMs = 300000) {
   return new Promise((res) => {
@@ -713,7 +725,7 @@ async function call(name, a = {}) {
       return text(`Slicing produced no G-code (exit ${r.code}).\n${(r.err || r.out).slice(-4000)}`, true);
     }
     const out = resolve(PROJECT(), a.out || basename(stl, extname(stl)) + ".gcode");
-    renameSync(join(dir, produced[0]), out);
+    moveFile(join(dir, produced[0]), out);
     const gcode = readFileSync(out, "utf8");
     const head = gcode.slice(0, 4000).split(/\r?\n/);
     const grab = (re) => (head.find((l) => re.test(l)) || "").replace(/^;\s*/, "").trim();
