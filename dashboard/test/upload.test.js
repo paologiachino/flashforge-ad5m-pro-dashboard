@@ -63,7 +63,7 @@ const payload = (over = {}) => ({
   project: "bracket-project",
   name: "bracket",
   note: "from sketch2d rev 7",
-  source: "https://sketch.lacrete.casa/#/s/parts/bracket.sketch.json",
+  source: "https://sketch.example.com/#/s/parts/bracket.sketch.json",
   files: {
     stl: { name: "bracket.stl", base64: Buffer.from("solid x\nendsolid x\n").toString("base64") },
     scad: { name: "bracket.scad", text: "cube(10);\n" },
@@ -107,7 +107,7 @@ test("uploads stl + scad + sketch", async () => {
   assert.equal(r.status, 200);
   const j = await r.json();
   assert.equal(j.revision.rev, 1);
-  assert.equal(j.revision.source_url, "https://sketch.lacrete.casa/#/s/parts/bracket.sketch.json");
+  assert.equal(j.revision.source_url, "https://sketch.example.com/#/s/parts/bracket.sketch.json");
   assert.equal(j.revision.note, "from sketch2d rev 7");
   for (const f of ["bracket-r1.stl", "bracket-r1.scad", "bracket-r1.sketch.json"]) {
     assert.ok(existsSync(join(projectDir, f)), f);
